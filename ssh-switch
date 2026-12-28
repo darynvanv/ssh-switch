@@ -1,0 +1,126 @@
+#!/bin/bash
+# SSH profiles: an SSH key, a Git commit name and email, and a GitHub CLI account.
+#   ssh-switch                pick a profile from a menu
+#   ssh-switch NAME           switch to a profile
+#   ssh-switch add            create or change a profile
+#   ssh-switch remove NAME    delete a profile (keys are left alone)
+#   ssh-switch github [NAME]  link a GitHub CLI account to a profile (default: the active one)
+#   ssh-switch list           show profiles, * marks the active one
+#   ssh-switch off            let SSH pick keys as it normally would
+set -e
+dir="$HOME/.ssh"
+active_conf="$dir/active_key.conf"
+config="$dir/config"
+store="$HOME/.config/ssh-switch/profiles.json"
+
+die() { echo "$1" >&2; exit 1; }
+mkdir -p "$(dirname "$store")"
+[[ -f $store ]] || echo '{"active":"","profiles":{}}' >"$store"
+
+save() { # jq arguments; the file is replaced in one step
+  local tmp
+  tmp=$(mktemp "$store.XXXXXX")
+  jq "$@" "$store" >"$tmp" && mv "$tmp" "$store"
+}
+names() { jq -r '.profiles | keys[]' "$store"; }
+active() { jq -r '.active' "$store"; }
+field() { jq -r --arg n "$1" --arg f "$2" '.profiles[$n][$f] // empty' "$store"; }
+valid_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9\ ._-]{0,23}$ ]]; }
+
+# Accounts gh is signed in to on github.com (gh cannot use an SSH key: it has its own login)
+gh_accounts() { gh auth status --hostname github.com --json hosts --jq '.hosts["github.com"][]?.login' 2>/dev/null || true; }
+
+gh_switch() {
+  local user
+  user=$(field "$1" ghUser)
+  if [[ -z $user ]]; then
+    echo "No GitHub account linked to '$1', so gh is unchanged (ssh-switch github '$1')"
+  elif gh auth switch --hostname github.com --user "$user" >/dev/null 2>&1; then
+    echo "GitHub CLI: $user"
+  else
+    echo "Could not switch gh to $user. Sign in again: ssh-switch github '$1'" >&2
+    command -v omarchy-notification-send >/dev/null && omarchy-notification-send "SSH profile" "gh is not signed in as $user" || true
+  fi
+}
+
+# Choose or sign in to a GitHub account and remember it for the profile
+link_github() {
+  local new="Sign in to another account" user
+  user=$({ gh_accounts; echo "$new"; echo "None"; } | gum choose --header "GitHub CLI account for $1") || return 0
+  if [[ $user == "$new" ]]; then
+    gh auth login --hostname github.com --git-protocol ssh --skip-ssh-key --web
+    user=$(gh api user --jq .login)
+  fi
+  [[ $user != None ]] || user=
+  save --arg n "$1" --arg u "$user" '.profiles[$n].ghUser = $u'
+  [[ -z $user ]] || echo "Profile '$1' uses GitHub account $user"
+  # Signing in makes gh switch accounts, so put the active profile's account back
+  local now
+  now=$(active)
+  [[ -z $now ]] || gh_switch "$now"
+}
+
+use() {
+  local key name email
+  key=$(field "$1" key) name=$(field "$1" gitName) email=$(field "$1" gitEmail)
+  [[ -n $key ]] || die "No profile called '$1'"
+  [[ $key != */* && -f $dir/$key ]] || die "Profile '$1' uses ~/.ssh/$key, which doesn't exist"
+  printf '# Written by ssh-switch\nHost *\n  IdentityFile ~/.ssh/%s\n  IdentitiesOnly yes\n' "$key" >"$active_conf"
+  chmod 600 "$active_conf"
+  # The include has to come before any Host block, so it goes on the first line
+  if ! grep -qx 'Include active_key.conf' "$config" 2>/dev/null; then
+    local tmp
+    tmp=$(mktemp -p "$dir")
+    { echo 'Include active_key.conf'; [[ -f $config ]] && { echo; cat "$config"; }; } >"$tmp"
+    chmod 600 "$tmp"
+    mv "$tmp" "$config"
+  fi
+  git config --global user.name "$name"
+  git config --global user.email "$email"
+  save --arg n "$1" '.active = $n'
+  echo "Profile: $1  ($key, $name <$email>)"
+  gh_switch "$1"
+}
+
+add() {
+  local profile key name email keyname
+  profile=$(gum input --header "Profile name (e.g. Work, Personal)") || exit 0
+  valid_name "$profile" || die "Use up to 24 letters, numbers, spaces, dots, dashes or underscores"
+  key=$({ for pub in "$dir"/*.pub; do [[ -f ${pub%.pub} ]] && basename "${pub%.pub}"; done; echo "Create a new key"; } |
+    gum choose --header "SSH key for $profile") || exit 0
+  if [[ $key == "Create a new key" ]]; then
+    keyname=$(gum input --header "File name for the new key" --value "id_ed25519_${profile// /_}") || exit 0
+    [[ -n $keyname && $keyname != */* && ! -e $dir/$keyname ]] || die "That key name is empty or already used"
+    ssh-keygen -t ed25519 -f "$dir/$keyname" -C "$keyname@$(uname -n)"
+    key=$keyname
+    echo; echo "Public key, to add to GitHub or your server:"; cat "$dir/$key.pub"; echo
+  fi
+  name=$(gum input --header "Git commit name" --value "$(git config --global user.name || true)") || exit 0
+  email=$(gum input --header "Git commit email" --value "$(git config --global user.email || true)") || exit 0
+  [[ -n $name && -n $email ]] || die "Name and email are both needed"
+  save --arg n "$profile" --arg k "$key" --arg gn "$name" --arg ge "$email" \
+    '.profiles[$n] += {key: $k, gitName: $gn, gitEmail: $ge}'
+  echo "Saved profile '$profile'."
+  link_github "$profile"
+  if gum confirm "Switch to it now?"; then use "$profile"; elif [[ $(active) == "$profile" ]]; then use "$profile"; fi
+}
+
+case ${1:-menu} in
+  menu)
+    [[ -n $(names) ]] || die "No profiles yet: run ssh-switch add"
+    choice=$(names | gum choose --header "Active profile: $(active)") || exit 0
+    use "$choice" ;;
+  add) add ;;
+  github)
+    profile=${2:-$(active)}
+    [[ -n $(field "$profile" key) ]] || die "No profile called '$profile'"
+    link_github "$profile" ;;
+  remove)
+    [[ -n $(field "$2" key) ]] || die "No profile called '$2'"
+    save --arg n "$2" 'del(.profiles[$n]) | if .active == $n then .active = "" else . end'
+    echo "Removed '$2'. Its key and your current settings are unchanged." ;;
+  list) names | while read -r n; do [[ $n == "$(active)" ]] && mark='*' || mark=' '; echo "$mark $n  ($(field "$n" key), $(field "$n" gitEmail))"; done ;;
+  off) rm -f "$active_conf"; save '.active = ""'; echo "SSH picks keys as normal. Git name and email are unchanged." ;;
+  -h | --help | help) sed -n '2,10s/^# \{0,1\}//p' "$0" ;;
+  *) use "$1" ;;
+esac

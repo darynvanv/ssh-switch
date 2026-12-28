@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "daryn.ssh-profile",
+  "name": "SSH Profile",
+  "version": "1.0.0",
+  "author": "daryn",
+  "description": "Shows and switches the SSH key and Git identity",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": { "displayName": "SSH Profile", "description": "Switch SSH key and Git identity", "category": "Tools", "allowMultiple": false, "defaultSection": "center" }
+}
